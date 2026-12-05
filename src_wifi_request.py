@@ -408,6 +408,9 @@ class MyApp:
             resp_dummy = session.get(gateway_url, headers=headers, timeout = 2)
             
             redirect_url = self.process_interstitial_html(resp_dummy.text)
+            if not redirect_url and 'awingconnect.vn' in (resp_dummy.url or ''):
+                # Router redirects (302) straight to the AWING page
+                redirect_url = resp_dummy.url
             if not redirect_url:
                 print('\n' + resp_dummy.text)
                 print("---> Không tìm thấy URL Redirect.")
@@ -440,30 +443,104 @@ class MyApp:
                 return False
 
             html_form = data['captiveContext']['contentAuthenForm']
-            real_action_url = re.search(r'action="([^"]+)"', html_form).group(1)
-            real_user = re.search(r'name="username" value="([^"]+)"', html_form).group(1)
-            real_pass = re.search(r'name="password" value="([^"]+)"', html_form).group(1)
-            
-            print(f"User: {real_user}")
-            print(f"Pass: {real_pass}")
-            print(f"Action: {real_action_url}")
+            form_soup = BeautifulSoup(html_form, 'html.parser')
+            auth_form = form_soup.find('form')
 
+            if auth_form is None:
+                print('\n' + html_form)
+                print("Lỗi: Không tìm thấy form đăng nhập trong contentAuthenForm")
+                return False
+
+            real_action_url = (auth_form.get('action') or '').strip()
             final_payload = {
-                'username': real_user,
-                'password': real_pass,
-                'dst': 'http://v1.awingconnect.vn/Success',
-                'popup': 'false'
+                input_tag.get('name'): input_tag.get('value', '')
+                for input_tag in auth_form.find_all('input')
+                if input_tag.get('name')
             }
 
-            session.headers.update({'Content-Type': 'application/x-www-form-urlencoded'})
-            final_resp = session.post(real_action_url, data=final_payload, timeout = 2)
+            print(f"User: {final_payload.get('username', '')}")
+            print(f"Pass: {final_payload.get('password', '')}")
+            print(f"Action: {real_action_url}")
 
-            if final_resp.status_code == 200 or final_resp.status_code == 302:
-                print("[SUCCESS] Đã đăng nhập thành công!: " + str(final_resp.status_code) + "\n")
+            # Send the request like a browser. Sometimes RouterOS/iNET has already
+            # authenticated successfully but does not return an HTTP response
+            # (the connection hangs until timeout), so the status code alone
+            # cannot be used to decide that login failed.
+            final_headers = {
+                'User-Agent': session.headers.get('User-Agent', ''),
+                'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
+                'Accept-Language': 'vi,fr-FR;q=0.9,fr;q=0.8,en-US;q=0.7,en;q=0.6',
+                'Origin': 'http://v1.awingconnect.vn',
+                'Referer': 'http://v1.awingconnect.vn/',
+                'Upgrade-Insecure-Requests': '1',
+                'X-Requested-With': None,  # remove the XHR header left over from VerifyUrl
+                'Content-Type': 'application/x-www-form-urlencoded',
+                'Connection': 'close'
+            }
+
+            login_confirmed = False
+            try:
+                # Do not use session.post() here: requests always reads the whole
+                # response body (even with stream=True or allow_redirects=False), so
+                # it will hang if the router returns 302 but does not send (or sends
+                # very slowly) the body. Call the adapter directly so only the
+                # status line + headers are read.
+                with requests.Session() as final_session:
+                    final_session.headers.update(final_headers)
+                    prepared = final_session.prepare_request(
+                        requests.Request('POST', real_action_url, data=final_payload)
+                    )
+                    proxies = requests.utils.resolve_proxies(
+                        prepared, final_session.proxies, final_session.trust_env
+                    )
+                    final_resp = final_session.get_adapter(real_action_url).send(
+                        prepared,
+                        stream=True,
+                        timeout=(2, 2),
+                        verify=final_session.verify,
+                        cert=final_session.cert,
+                        proxies=proxies
+                    )
+                    try:
+                        status_code = final_resp.status_code
+                    finally:
+                        final_resp.close()
+
+                if status_code in (200, 302):
+                    print("[SUCCESS] Đã đăng nhập thành công!: " + str(status_code) + "\n")
+                    login_confirmed = True
+                else:
+                    print(f"[FAIL] Server phản hồi: {status_code}\n")
+                    return False
+
+            except requests.RequestException as e:
+                print(f"[INFO] Router không trả response sau khi POST login: {e}")
+                print("       Có thể router đã xác thực xong, đang kiểm tra internet...")
+
+            if login_confirmed:
                 return True
-            
-            print('\n' + final_resp.text)
-            print(f"[FAIL] Server phản hồi: {final_resp.status_code}\n")
+
+            # The router often authenticates successfully but returns no response
+            # (or a very late one), so wait for real internet access instead of
+            # assuming login failed.
+            wait_start = time.time()
+            last_log_second = -1
+            wait_timeout = 30
+
+            while time.time() - wait_start < wait_timeout:
+                if self.check_internet():
+                    waited = int(time.time() - wait_start)
+                    print(f"[SUCCESS] Đã đăng nhập thành công (xác nhận qua internet sau {waited}s)!\n")
+                    return True
+
+                elapsed = int(time.time() - wait_start)
+                if elapsed >= 5 and elapsed // 5 != last_log_second:
+                    last_log_second = elapsed // 5
+                    print(f"  ... vẫn đang chờ internet ({elapsed}s/{wait_timeout}s)")
+
+                time.sleep(0.5)
+
+            print(f"[FAIL] Đã chờ {wait_timeout}s nhưng vẫn chưa có internet sau khi gửi login.\n")
             return False
 
         except Exception as e:
@@ -472,10 +549,33 @@ class MyApp:
         
     def process_interstitial_html(self, html):
         soup = BeautifulSoup(html, 'html.parser')
+
+        # New iNET flow: the router interstitial page no longer has the authForm;
+        # it only contains a meta refresh pointing directly to AWING, e.g.:
+        #   <meta http-equiv="refresh"
+        #         content="0; url=http://v1.awingconnect.vn/login?serial=...">
+        refresh_tag = soup.find(
+            'meta',
+            attrs={'http-equiv': re.compile(r'^\s*refresh\s*$', re.IGNORECASE)}
+        )
+        if refresh_tag:
+            content = refresh_tag.get('content', '')
+            match = re.search(r'url\s*=\s*(.+)', content, re.IGNORECASE | re.DOTALL)
+            if match:
+                redirect_url = match.group(1).strip()
+                # Strip surrounding quotes from the URL if present: url="..." or url='...'
+                if (len(redirect_url) >= 2
+                        and redirect_url[0] in ('"', "'")
+                        and redirect_url[-1] == redirect_url[0]):
+                    redirect_url = redirect_url[1:-1].strip()
+                if redirect_url:
+                    return redirect_url
+
+        # Old flow: hidden form id="authForm" containing the URL parameters
         form = soup.find('form', id='authForm')
         
         if not form:
-            print("Lỗi: Không tìm thấy form authForm trong HTML")
+            print("Lỗi: Không tìm thấy URL Redirect (meta refresh) hoặc form authForm trong HTML")
             return None
         
         id_mapping = {
@@ -662,7 +762,7 @@ class MyApp:
         
 
     def load_data(self):
-        # Mặc định: internet_check_interval = 2s, login_retry_duration = never_time (nv)
+        # Defaults: internet_check_interval = 2s, login_retry_duration = never_time (nv)
         pass
 
     def save_winreg_variables(self, name, value):
@@ -732,7 +832,7 @@ def load_embedded_font():
             with open(font_path, "wb") as f:
                 f.write(font_data)
 
-        # 0x10 = FR_PRIVATE: Nạp font riêng cho tiến trình này, tự giải phóng khi tắt app
+        # 0x10 = FR_PRIVATE: load the font for this process only; released on exit
         ctypes.windll.gdi32.AddFontResourceExW(font_path, 0x10, 0)
     except Exception as e:
         print(f"Font loading error: {e}")
