@@ -43,7 +43,7 @@ class DoubleClickWin32Icon(pystray_win32.Icon):
 class MyApp:
     def __init__(self, root):
         
-        self.version = '1.5.7'
+        self.version = '1.5.8'
         
         self.root = root
         
